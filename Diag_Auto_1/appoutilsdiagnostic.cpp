@@ -1,7 +1,6 @@
 #include "appoutilsdiagnostic.h"
 #include <cstring>
 #include <QDebug>
-#include <QThread>
 
 AppOutilsDiagnostic::AppOutilsDiagnostic(QObject *parent)
     : QObject(parent), wCard(0), wBus(0), estOuvert(false)
@@ -9,6 +8,7 @@ AppOutilsDiagnostic::AppOutilsDiagnostic(QObject *parent)
     libMux = new QLibrary("MuxDLL", this);
     libMux->load();
 }
+
 
 AppOutilsDiagnostic::~AppOutilsDiagnostic()
 {
@@ -19,26 +19,29 @@ QStringList AppOutilsDiagnostic::rechercherCartes()
 {
     QStringList listeCartes;
 
+    // Vérifie que MuxDLL.dll est bien présente dans le dossier de l'exécutable
     if (!libMux->isLoaded() && !libMux->load()) {
         listeCartes.append("Erreur : MuxDLL.dll manquante dans le dossier debug !");
         return listeCartes;
     }
 
+    // Demande au driver le nombre de boîtiers USB-MUX connectés
     unsigned long nbCartes = 0;
     if (MuxCountCards(&nbCartes) != STATUS_OK || nbCartes == 0) {
         return listeCartes;
     }
 
+    // Parcourt chaque interface détectée pour lire ses informations
     for (unsigned long i = 0; i < nbCartes; ++i) {
         unsigned short numCarte = static_cast<unsigned short>(i);
         tMuxInformations infos;
         std::memset(&infos, 0, sizeof(infos));
 
-        // 1. Initialisation des structures internes de la carte avant interrogation
+        // 1. Initialise les structures internes du driver pour cette carte
         MuxInit(numCarte);
         tMuxStatus st = MuxGetInformations(numCarte, &infos);
 
-        // 2. Si le driver exige une ouverture
+        // 2. Certains firmwares nécessitent une ouverture temporaire pour lire le numéro de série
         if (st != STATUS_OK || infos.szSerialNumber[0] == '\0') {
             tMuxConfigMode cfg;
             std::memset(&cfg, 0, sizeof(cfg));
@@ -51,7 +54,7 @@ QStringList AppOutilsDiagnostic::rechercherCartes()
             }
         }
 
-        // 3. Récupération du numéro de série (1131, 107, 1116...)
+        // 3. Formate la chaîne affichée dans la liste déroulante de l'IHM
         QString numSerie = QString::fromLatin1(infos.szSerialNumber).trimmed();
         if (st == STATUS_OK && !numSerie.isEmpty()) {
             listeCartes.append(QString("%1 - Interface USB-MUX - %2").arg(i).arg(numSerie));
@@ -62,8 +65,11 @@ QStringList AppOutilsDiagnostic::rechercherCartes()
 
     return listeCartes;
 }
+
+
 bool AppOutilsDiagnostic::ouvrirEtConfigurerCom(unsigned short numCarte)
 {
+    // Si une communication était déjà active, on la ferme proprement avant de réouvrir
     if (estOuvert) {
         fermerCom();
     }
@@ -71,6 +77,7 @@ bool AppOutilsDiagnostic::ouvrirEtConfigurerCom(unsigned short numCarte)
     wCard = numCarte;
     wBus  = 0;
 
+    // Fonction lambda utilitaire pour afficher les codes d'erreur MuxDLL dans la console Qt
     auto afficherErreurMux = [](const QString &etape, tMuxStatus st) {
         char *errStr = nullptr;
         MuxGetLastErrorString(&errStr);
@@ -79,14 +86,14 @@ bool AppOutilsDiagnostic::ouvrirEtConfigurerCom(unsigned short numCarte)
                  << "| Detail =" << (errStr ? errStr : "aucun");
     };
 
-    // 1. Initialisation
+    // Étape 1 : Initialisation logicielle de la carte
     tMuxStatus st = MuxInit(wCard);
     if (st != STATUS_OK) {
         afficherErreurMux("MuxInit", st);
         return false;
     }
 
-    // 2. Ouverture
+    // Étape 2 : Ouverture de la carte en mode application standard
     tMuxConfigMode cfgMode;
     cfgMode.eMuxMode = MODE_APPLI;
     cfgMode.wBusInterface = 0;
@@ -96,7 +103,7 @@ bool AppOutilsDiagnostic::ouvrirEtConfigurerCom(unsigned short numCarte)
         return false;
     }
 
-    // 3. Mode FIFO
+    // Étape 3 : Configuration du mode opératoire en FIFO (file d'attentes)
     tCanOper canOper;
     canOper.eCanOperMode = CAN_OPER_ANA_FIFO;
     canOper.wFifoSize = 256;
@@ -107,11 +114,11 @@ bool AppOutilsDiagnostic::ouvrirEtConfigurerCom(unsigned short numCarte)
         return false;
     }
 
-    // 4. Configuration bus 125 kbit/s
+    // Étape 4 : Configuration du Bit Timing pour 125 kbit/s
     tCanBus canBus;
     canBus.wBRP   = 4;
-    canBus.wTSEG1 = 11;
-    canBus.wTSEG2 = 4;
+    canBus.wTSEG1 = 12;
+    canBus.wTSEG2 = 3;
     canBus.wSJW   = 1;
     canBus.wSPL   = 1;
     st = CanConfigBus(wCard, wBus, &canBus);
@@ -120,15 +127,19 @@ bool AppOutilsDiagnostic::ouvrirEtConfigurerCom(unsigned short numCarte)
         MuxClose(wCard);
         return false;
     }
-    // 5. Transceiver High-Speed (125 kbit/s)
-    st = CanSelectTransceiverHS(wCard, wBus, CAN_HS);
+
+    // Étape 5 : Basculement de l'interface physique sur le transceiver Low Speed
+    // Indispensable pour dialoguer avec le bus CAN Carrosserie (CAN LS) du combiné PSA
+    st = CanSelectTransceiverHS(wCard, wBus, static_cast<tCanType>(0));
     if (st != STATUS_OK) {
-        afficherErreurMux("CanSelectTransceiverHS", st);
+        afficherErreurMux("CanSelectTransceiverHS(LS)", st);
         MuxClose(wCard);
         return false;
     }
+    CanConfigTransceiverLS(wCard, wBus, 1, 1, 0);
+    CanConfigTerminationLS(wCard, wBus, 1);
 
-    // 6. Activation du bus CAN
+    // Étape 6 : Activation effective du contrôleur CAN sur le bus
     st = CanActivate(wCard, wBus);
     if (st != STATUS_OK) {
         afficherErreurMux("CanActivate", st);
@@ -139,17 +150,26 @@ bool AppOutilsDiagnostic::ouvrirEtConfigurerCom(unsigned short numCarte)
     estOuvert = true;
     return true;
 }
+
+
 void AppOutilsDiagnostic::envoyerTramesInitPSA()
 {
     if (!estOuvert) {
         return;
     }
 
+    // Si le véhicule est encore à l'état "Éteint", on force la mise du contact
+    if (data0F6[0] == 0x00) {
+        setEtatDemarrage(1);
+    }
+
+    // Recherche ou création d'un QTimer nommé "timerPSA"
     QTimer *timer = findChild<QTimer *>("timerPSA");
     if (!timer) {
         timer = new QTimer(this);
         timer->setObjectName("timerPSA");
 
+        // À chaque tick du timer (16 ms), on envoie la trame suivante dans la table
         connect(timer, &QTimer::timeout, this, [this]() {
             if (!estOuvert) {
                 return;
@@ -157,38 +177,156 @@ void AppOutilsDiagnostic::envoyerTramesInitPSA()
 
             struct TramePSA {
                 unsigned long id;
-                unsigned short len;
-                unsigned char data[8];
+                unsigned char *data;
             };
 
-            static const TramePSA tableTrames[6] = {
-                { 0x0F6, 8, { 0x8E, 0x64, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00 } },
-                { 0x036, 8, { 0x0E, 0x00, 0x00, 0x05, 0x01, 0x00, 0x00, 0xA0 } },
-                { 0x168, 8, { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
-                { 0x128, 8, { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
-                { 0x0B6, 8, { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
-                { 0x161, 8, { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } }
+            // Table des 6 identifiants CAN attendus par le combiné
+            const TramePSA tableTrames[6] = {
+                { 0x0F6, data0F6 },
+                { 0x036, data036 },
+                { 0x168, data168 },
+                { 0x128, data128 },
+                { 0x0B6, data0B6 },
+                { 0x161, data161 }
             };
 
             static int idxTrame = 0;
             const TramePSA &trame = tableTrames[idxTrame];
 
+            // Préparation de la structure de message MuxDLL
             tCanMsg msg;
             std::memset(&msg, 0, sizeof(msg));
-            msg.eTypeId  = CAN_ID_STD;
-            msg.eService = CAN_SVC_TRANSMIT_DATA;
+            msg.eTypeId  = CAN_ID_STD;            // Identifiant standard 11 bits
+            msg.eService = CAN_SVC_TRANSMIT_DATA; // Trame de données (pas une requête RTR)
             msg.dwIdent  = trame.id;
-            msg.wDataLen = trame.len;
-            std::memcpy(msg.bData, trame.data, trame.len);
+            msg.wDataLen = 8;                     // Longueur fixe de 8 octets
+            std::memcpy(msg.bData, trame.data, 8);
 
+            // Envoi immédiat sur le bus CAN
             CanSendMsg(wCard, wBus, &msg);
 
+            // Passage à la trame suivante (boucle modulo 6)
             idxTrame = (idxTrame + 1) % 6;
         });
     }
 
-    timer->start(16); // 1 trame toutes les 16 ms = cycle complet des 6 trames toutes les ~100 ms
+    timer->start(16); //
 }
+
+void AppOutilsDiagnostic::setEtatDemarrage(int etat)
+{
+    if (etat == 0) {
+        // État 0 : Véhicule éteint -> mise en veille du combiné
+        data0F6[0] = 0x00;
+        data036[3] &= 0x0F; // Conserve uniquement le réglage d'intensité lumineuse
+        data036[4] = 0x00;
+    } else if (etat == 1) {
+        // État 1 : Contact mis  -> réveil de l'électronique et des écrans
+        data0F6[0] = 0xC8;
+        data036[3] = (data036[3] & 0x0F) | 0x30; // Bits hauts = activation du panel
+        data036[4] = 0x01;                       // Mode de fonctionnement normal
+    } else if (etat == 2) {
+        // État 2 : Moteur démarré -> information alternateur actif
+        data0F6[0] = 0xCA;
+        data036[3] = (data036[3] & 0x0F) | 0x30;
+        data036[4] = 0x01;
+    }
+}
+void AppOutilsDiagnostic::setTousVoyants(bool allumer)
+{
+    if (allumer) {
+        // Trame 0x128 :
+        data128[0] = 0x30; // Frein à main (bit 5 -> 0x20) + Réserve essence (bit 4 -> 0x10)
+        data128[1] = 0xC0; // Service (bit 7 -> 0x80) + STOP (bit 6 -> 0x40)
+        data128[2] = 0x10; // ESP (bit 4 -> 0x10)
+        data128[3] = 0x00;
+        data128[4] = 0xFE; // Position(7), Croisement(6), Route(5), AB AV(4), AB AR(3), Cligno D(2), Cligno G(1)
+        data128[5] = 0x80; // Maintien combiné actif (bit 7 -> 0x80)
+
+        // Trame 0x168 :
+        data168[0] = 0x80; // Alerte T° huile (bit 7 -> 0x80)
+        data168[1] = 0xFF; // Test des bits non documentés de l'octet 1
+        data168[3] = 0x20; // Défaut ABS (bit 5 -> 0x20)
+        data168[4] = 0x30; // Airbag Conducteur (bit 5 -> 0x20) + Voyant Moteur (bit 4 -> 0x10)
+        data168[5] = 0x00;
+    } else {
+        data128[0] = 0x00;
+        data128[1] = 0x00;
+        data128[2] = 0x00;
+        data128[3] = 0x00;
+        data128[4] = 0x00;
+        data128[5] = 0x80; // Maintien du bit "Combiné actif" à 1
+
+        std::memset(data168, 0, 8);
+    }
+}
+
+void AppOutilsDiagnostic::setVoyantUnitaire(unsigned long trameId, int octet, int bit, bool actif)
+{
+    if (octet < 0 || octet > 7 || bit < 0 || bit > 7) return;
+
+    // Sélectionne le buffer correspondant à l'identifiant CAN
+    unsigned char *cible = nullptr;
+    if (trameId == 0x128) {
+        cible = data128;
+    } else if (trameId == 0x168) {
+        cible = data168;
+    } else {
+        return;
+    }
+
+    if (actif) {
+        // Opération OU logique (|=) pour passer uniquement le bit ciblé à 1
+        cible[octet] |= static_cast<unsigned char>(1 << bit);
+    } else {
+        // Opération ET logique avec complément (~) pour passer uniquement le bit ciblé à 0
+        cible[octet] &= static_cast<unsigned char>(~(1 << bit));
+    }
+
+    // Sécurité : garantit que le bit 7 de l'octet 5 de 0x128 reste toujours à 1
+    data128[5] |= 0x80;
+}
+
+
+void AppOutilsDiagnostic::setAiguilles(int rpm, int vitesseKmh, int jaugeEssencePct, int tempEauDeg)
+{
+    // 1. Compte-tours (0x0B6 )
+    unsigned short rawRpm = static_cast<unsigned short>(rpm * 8);
+    data0B6[0] = (rawRpm >> 8) & 0xFF; // Octet de poids fort (MSB)
+    data0B6[1] = rawRpm & 0xFF;        // Octet de poids faible (LSB)
+
+    // 2. Compteur de vitesse (0x0B6 )
+    unsigned short rawVit = static_cast<unsigned short>(vitesseKmh * 100);
+    data0B6[2] = (rawVit >> 8) & 0xFF; // Octet de poids fort (MSB)
+    data0B6[3] = rawVit & 0xFF;        // Octet de poids faible (LSB)
+
+    // 3. Température d'eau (0x0F6)
+    data0F6[1] = static_cast<unsigned char>(tempEauDeg + 40);
+
+    // 4. Jauge à carburant (0x161 )
+    data161[3] = static_cast<unsigned char>(jaugeEssencePct);
+}
+
+
+void AppOutilsDiagnostic::setRapportBVA(int rapportBVA)
+{
+    data128[6] = static_cast<unsigned char>((rapportBVA & 0x0F) << 4);
+}
+
+void AppOutilsDiagnostic::setRetroeclairage(int intensitePct, bool feuxPosition)
+{
+    // Convertit le pourcentage
+    unsigned char niveau = static_cast<unsigned char>((intensitePct * 15) / 100);
+    data036[3] = (data036[3] & 0xF0) | (niveau & 0x0F);
+
+    // Le combiné passe en éclairage nocturne lorsque le bit 7 (feux de position) de 0x128[4] est à 1
+    if (feuxPosition && intensitePct > 0) {
+        data128[4] |= 0x80;
+    } else {
+        data128[4] &= ~0x80;
+    }
+}
+
 
 void AppOutilsDiagnostic::fermerCom()
 {
